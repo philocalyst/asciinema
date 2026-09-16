@@ -63,6 +63,19 @@ require_terminal() {
     fi
 }
 
+# A recording is only trustworthy if asciinema can parse it back: round-trip it
+# through the CLI, then check the shape of the first and last lines.
+assert_valid_cast() {
+    local file=$1 header last
+
+    "$ASCIINEMA_BIN" convert "$file" - > /dev/null
+    header=$(head -n 1 "$file")
+    last=$(grep -v '^$' "$file" | tail -n 1)
+
+    [[ "$header" == *'"version":3'* ]]
+    [[ "$last" == *'"x"'* ]]
+}
+
 @test "help: short flag" {
     run -0 "$ASCIINEMA_BIN" -h
     [[ "$output" == *"Terminal session recorder"* ]]
@@ -267,4 +280,92 @@ require_terminal() {
 
     "$ASCIINEMA_BIN" convert --overwrite "$FIXTURES/minimal-v2.cast" converted.cast
     grep -Fq '"version":3' converted.cast
+}
+
+@test "record: hook receives the recording stream" {
+    "$ASCIINEMA_BIN" record --headless --command 'echo "hook test"' \
+        --hook 'cat > hook.cast' --return record.cast
+
+    assert_valid_cast record.cast
+    assert_valid_cast hook.cast
+    cmp record.cast hook.cast
+    grep -Fq 'hook test' hook.cast
+}
+
+@test "record: multiple hooks receive identical streams" {
+    "$ASCIINEMA_BIN" record --headless --command 'echo "two hooks"' \
+        --hook 'cat > hook_a.cast' --hook 'cat > hook_b.cast' --return record.cast
+
+    cmp hook_a.cast hook_b.cast
+    grep -Fq 'two hooks' hook_a.cast
+    grep -Fq 'two hooks' hook_b.cast
+}
+
+@test "record: hook environment describes the session" {
+    "$ASCIINEMA_BIN" record --headless --command 'true' \
+        --hook "cat > /dev/null; printf '%s %s %s' \"\$ASCIINEMA_SESSION\" \"\$ASCIINEMA_OUTPUT_FILE\" \"\$ASCIINEMA_SERVER_URL\" > hook_env" \
+        --return record.cast
+
+    [ -s hook_env ]
+    grep -Fq 'record.cast' hook_env
+    grep -Fq 'https://asciinema.example.com' hook_env
+}
+
+@test "record: failing hook fails the session but keeps the recording" {
+    run -1 "$ASCIINEMA_BIN" record --headless --command 'echo "kept"' \
+        --hook 'echo boom >&2; exit 7' --return record.cast
+
+    [[ "$output" == *"exit status: 7"* ]]
+    [[ "$output" == *"boom"* ]]
+    grep -Fq 'kept' record.cast
+}
+
+@test "record: hook which never reads is failed instead of stalling the session" {
+    run -1 timeout 60 "$ASCIINEMA_BIN" record --headless \
+        --command 'dd if=/dev/zero bs=1024 count=20480 2>/dev/null' \
+        --hook 'exec sleep 60' --return record.cast
+
+    [[ "$output" == *"not reading"* ]]
+    [ -s record.cast ]
+}
+
+@test "stream: hook receives the live stream" {
+    "$ASCIINEMA_BIN" stream --headless --local 127.0.0.1:8082 \
+        --command 'echo "stream hook test"' --hook 'cat > hook.cast' --return
+
+    assert_valid_cast hook.cast
+    grep -Fq 'stream hook test' hook.cast
+}
+
+@test "session: hook as the only output" {
+    "$ASCIINEMA_BIN" session --headless --hook 'cat > hook.cast' \
+        --command 'echo "session hook test"' --return
+
+    assert_valid_cast hook.cast
+    grep -Fq 'session hook test' hook.cast
+}
+
+@test "session: failing hook fails the session" {
+    run -1 "$ASCIINEMA_BIN" session --headless --command 'true' \
+        --hook 'echo session-boom >&2; exit 7' --return
+
+    [[ "$output" == *"exit status: 7"* ]]
+    [[ "$output" == *"session-boom"* ]]
+}
+
+@test "config: session hooks are run" {
+    printf '[session]\nhooks = ["cat > config_hook.cast"]\n' >> "$ASCIINEMA_CONFIG_HOME/config.toml"
+
+    "$ASCIINEMA_BIN" session --headless --output-file session.cast \
+        --command 'echo "config hook test"' --return
+
+    assert_valid_cast config_hook.cast
+    grep -Fq 'config hook test' config_hook.cast
+}
+
+@test "config: malformed hook entry is rejected" {
+    printf '[session]\nhooks = [{ command = "true" }]\n' >> "$ASCIINEMA_CONFIG_HOME/config.toml"
+
+    run -1 "$ASCIINEMA_BIN" session --headless --output-file session.cast \
+        --command 'true' --return
 }
